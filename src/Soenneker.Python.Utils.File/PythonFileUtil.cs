@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging;
-using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.Python.Utils.File.Abstract;
@@ -134,24 +133,24 @@ public sealed class PythonFileUtil : IPythonFileUtil
         rewritten = line;
 
         // Skip obvious multi-line/continuation patterns (don’t risk corrupting them)
-        string trimmed = line.TrimStart();
-        if (!trimmed.StartsWith("from .", StringComparison.Ordinal))
+        ReadOnlySpan<char> trimmed = line.AsSpan().TrimStart();
+        if (!trimmed.StartsWith("from .", StringComparison.Ordinal) || trimmed.StartsWith("from ..", StringComparison.Ordinal))
             return false;
 
-        if (line.Contains("\\") || line.Contains("import (") || trimmed.EndsWith('('))
+        if (line.Contains("\\") || line.Contains("import (") || trimmed[^1] == '(')
             return false;
 
         var m = _fromImportRegex.Match(line);
         if (!m.Success)
             return false;
 
-        string indent = m.Groups["indent"].Value;
-        string dots = m.Groups["dots"].Value;          // ".", "..", "..."
-        string module = m.Groups["module"].Value;      // may be empty for "from . import X"
-        string imported = m.Groups["imported"].Value.TrimEnd();
-        string comment = m.Groups["comment"].Success ? m.Groups["comment"].Value : "";
+        ReadOnlySpan<char> indent = m.Groups["indent"].ValueSpan;
+        Group dots = m.Groups["dots"];          // ".", "..", "..."
+        ReadOnlySpan<char> module = m.Groups["module"].ValueSpan;      // may be empty for "from . import X"
+        ReadOnlySpan<char> imported = m.Groups["imported"].ValueSpan.TrimEnd();
+        ReadOnlySpan<char> comment = m.Groups["comment"].ValueSpan;
 
-        if (imported.IsNullOrEmpty())
+        if (imported.IsEmpty)
             return false;
 
         // We can safely rewrite ONLY single-dot relative imports.
@@ -167,11 +166,9 @@ public sealed class PythonFileUtil : IPythonFileUtil
 
         // from . import X        -> from <pkg> import X
         // from .foo import X     -> from <pkg>.foo import X
-        string fullModule = module.IsNullOrEmpty()
-            ? packageName
-            : $"{packageName}.{module}";
-
-        rewritten = $"{indent}from {fullModule} import {imported}{comment}";
+        rewritten = module.IsEmpty
+            ? $"{indent}from {packageName} import {imported}{comment}"
+            : $"{indent}from {packageName}.{module} import {imported}{comment}";
         return true;
     }
 }
