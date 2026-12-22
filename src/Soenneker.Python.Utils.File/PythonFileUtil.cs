@@ -7,6 +7,7 @@ using Soenneker.Utils.File.Abstract;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,12 +20,6 @@ public sealed class PythonFileUtil : IPythonFileUtil
     private readonly ILogger<PythonFileUtil> _logger;
     private readonly IFileUtil _fileUtil;
     private readonly IDirectoryUtil _directoryUtil;
-
-    // Matches single-line "from .foo import bar" and "from . import bar"
-    // Captures: indent, dots, module(optional), imported(rest), comment(optional)
-    private static readonly Regex _fromImportRegex = new(
-        @"^(?<indent>\s*)from\s+(?<dots>\.+)(?<module>[A-Za-z_][A-Za-z0-9_\.]*)?\s+import\s+(?<imported>.*?)(?<comment>\s*#.*)?\s*$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex _pythonIdentifierRegex = new(
         "^[A-Za-z_][A-Za-z0-9_]*$",
@@ -109,66 +104,83 @@ public sealed class PythonFileUtil : IPythonFileUtil
         if (relativeDirectory == ".")
             return rootPackageName;
 
-        string[] segments = relativeDirectory.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
-        string currentDirectory = root;
-        var packageName = rootPackageName;
-
-        foreach (string segment in segments)
+        int start = 0;
+        while (start < relativeDirectory.Length)
         {
-            if (!_pythonIdentifierRegex.IsMatch(segment))
+            int separator = relativeDirectory.AsSpan(start).IndexOfAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            int end = separator < 0 ? relativeDirectory.Length : start + separator;
+            if (!_pythonIdentifierRegex.IsMatch(relativeDirectory.AsSpan(start, end - start)))
                 return null;
 
-            currentDirectory = Path.Combine(currentDirectory, segment);
-            if (!await _fileUtil.Exists(Path.Combine(currentDirectory, "__init__.py"), cancellationToken).NoSync())
+            string initPath = Path.Join(root, relativeDirectory.AsSpan(0, end), "__init__.py");
+            if (!await _fileUtil.Exists(initPath, cancellationToken).NoSync())
                 return null;
 
-            packageName += $".{segment}";
+            start = end + 1;
         }
 
-        return packageName;
+        return string.Create(rootPackageName.Length + 1 + relativeDirectory.Length, (rootPackageName, relativeDirectory), static (output, state) =>
+        {
+            state.rootPackageName.CopyTo(output);
+            output[state.rootPackageName.Length] = '.';
+            Span<char> path = output[(state.rootPackageName.Length + 1)..];
+            state.relativeDirectory.CopyTo(path);
+            path.Replace(Path.DirectorySeparatorChar, '.');
+            if (Path.AltDirectorySeparatorChar != Path.DirectorySeparatorChar)
+                path.Replace(Path.AltDirectorySeparatorChar, '.');
+        });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool TryRewriteRelativeImportLine(string line, string packageName, out string rewritten)
     {
         rewritten = line;
 
         // Skip obvious multi-line/continuation patterns (don’t risk corrupting them)
         ReadOnlySpan<char> trimmed = line.AsSpan().TrimStart();
-        if (!trimmed.StartsWith("from .", StringComparison.Ordinal) || trimmed.StartsWith("from ..", StringComparison.Ordinal))
+        if (!trimmed.StartsWith("from .", StringComparison.Ordinal) || (trimmed.Length > 6 && trimmed[6] == '.'))
             return false;
 
-        if (line.Contains("\\") || line.Contains("import (") || trimmed[^1] == '(')
+        if (line.Contains('\\') || line.Contains("import (") || trimmed[^1] == '(')
             return false;
 
-        var m = _fromImportRegex.Match(line);
-        if (!m.Success)
+        // The prefix check already consumed "from ." and excluded parent imports.
+        int end = 6;
+        if (end < trimmed.Length && (char.IsAsciiLetter(trimmed[end]) || trimmed[end] == '_'))
+        {
+            do
+            {
+                end++;
+            } while (end < trimmed.Length && (char.IsAsciiLetterOrDigit(trimmed[end]) || trimmed[end] is '_' or '.'));
+        }
+
+        if (end == trimmed.Length || !char.IsWhiteSpace(trimmed[end]))
             return false;
 
-        ReadOnlySpan<char> indent = m.Groups["indent"].ValueSpan;
-        Group dots = m.Groups["dots"];          // ".", "..", "..."
-        ReadOnlySpan<char> module = m.Groups["module"].ValueSpan;      // may be empty for "from . import X"
-        ReadOnlySpan<char> imported = m.Groups["imported"].ValueSpan.TrimEnd();
-        ReadOnlySpan<char> comment = m.Groups["comment"].ValueSpan;
-
-        if (imported.IsEmpty)
+        ReadOnlySpan<char> keyword = trimmed[end..].TrimStart();
+        if (keyword.Length <= 6 || !keyword.StartsWith("import", StringComparison.Ordinal) || !char.IsWhiteSpace(keyword[6]))
             return false;
 
-        // We can safely rewrite ONLY single-dot relative imports.
-        // Multi-dot relative imports depend on parent package context and are not safe to auto-flatten.
-        if (dots.Length != 1)
+        ReadOnlySpan<char> payload = keyword[6..].TrimStart();
+        if (payload.IsEmpty || payload[0] == '#')
             return false;
 
-        // Preserve any trailing comment already captured in "comment" group.
-        // Remove comment from imported payload if regex captured it as part of imported (paranoia)
-        // (regex is non-greedy for imported, but keep it defensive)
-        if (comment.Length > 0 && imported.EndsWith(comment, StringComparison.Ordinal))
-            imported = imported[..^comment.Length].TrimEnd();
+        // Comments retain their original spacing, including any trailing whitespace.
+        int payloadStart = trimmed.Length - payload.Length;
+        if (!payload.Contains('#'))
+            payload = payload.TrimEnd();
 
-        // from . import X        -> from <pkg> import X
-        // from .foo import X     -> from <pkg>.foo import X
-        rewritten = module.IsEmpty
-            ? $"{indent}from {packageName} import {imported}{comment}"
-            : $"{indent}from {packageName}.{module} import {imported}{comment}";
+        ReadOnlySpan<char> prefix = line.AsSpan(0, line.Length - trimmed.Length + 5);
+        ReadOnlySpan<char> module = end == 6 ? default : trimmed[5..end];
+        // With ordinary spacing the original suffix can be copied as a single span.
+        if (payloadStart - end == " import ".Length && trimmed[end] == ' ' && keyword[6] == ' ')
+        {
+            int suffixStart = module.IsEmpty ? end : 5;
+            rewritten = string.Concat(prefix, packageName, trimmed[suffixStart..(payloadStart + payload.Length)]);
+        }
+        else
+            rewritten = $"{prefix}{packageName}{module} import {payload}";
+
         return true;
     }
 }
