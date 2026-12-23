@@ -1,3 +1,4 @@
+using Soenneker.Utils.Directory.Abstract;
 using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
@@ -36,8 +37,8 @@ public sealed class PythonFileUtilTests : HostedUnitTest
 
         try
         {
-            Directory.CreateDirectory(featureDirectory);
-            Directory.CreateDirectory(looseDirectory);
+            await Resolve<IDirectoryUtil>(true).Create(featureDirectory, cancellationToken: cancellationToken);
+            await Resolve<IDirectoryUtil>(true).Create(looseDirectory, cancellationToken: cancellationToken);
             await _fileUtil.Write(Path.Combine(root, "__init__.py"), string.Empty, cancellationToken: cancellationToken);
             await _fileUtil.Write(Path.Combine(features, "__init__.py"), string.Empty, cancellationToken: cancellationToken);
             await _fileUtil.Write(Path.Combine(featureDirectory, "__init__.py"), string.Empty, cancellationToken: cancellationToken);
@@ -58,8 +59,8 @@ public sealed class PythonFileUtilTests : HostedUnitTest
         }
         finally
         {
-            if (Directory.Exists(parent))
-                Directory.Delete(parent, true);
+            if (await Resolve<IDirectoryUtil>(true).Exists(parent))
+                await Resolve<IDirectoryUtil>(true).Delete(parent);
         }
     }
 }
